@@ -1,0 +1,223 @@
+import math
+import numpy as np
+
+
+class LayerNorm:
+    def __init__(self, weight, bias):
+        self.weight = weight
+        self.bias = bias
+
+    def __call__(self, x):
+        """Provided: Normalize each token's features; input/output [B,L,D]."""
+        mean = x.mean(axis=-1, keepdims=True)
+        centered = x - mean
+        variance = (centered * centered).mean(axis=-1, keepdims=True)
+        normalized = centered / np.sqrt(variance + 1e-5)
+        return normalized * self.weight + self.bias
+
+
+class MultiHeadAttention:
+    def __init__(self, weights, prefix, heads):
+        self.qkv_weight = weights[prefix + '.in_proj_weight']
+        self.qkv_bias = weights[prefix + '.in_proj_bias']
+        self.out_weight = weights[prefix + '.out_proj.weight']
+        self.out_bias = weights[prefix + '.out_proj.bias']
+        self.heads = heads
+        self.width = self.out_bias.shape[0]
+        self.head_dim = self.width // heads
+
+    def split_heads(self, x):
+        """TODO-02: Split D features into H heads."""
+        multi = x.reshape(x.shape[0], x.shape[1], self.heads, self.head_dim)
+        return multi.transpose(0, 2, 1, 3)
+
+    def __call__(self, x, causal=False):
+        """TODO-03: Compute H-head attention."""
+        qkv = x @ self.qkv_weight.T + self.qkv_bias
+        q, k, v = np.split(qkv, 3, axis=-1)
+        q = self.split_heads(q)
+        k = self.split_heads(k)
+        v = self.split_heads(v)
+        k = k.transpose(0, 1, 3, 2)
+        scores = np.matmul(q, k) / math.sqrt(self.head_dim)
+        if causal:
+            for query in range(x.shape[1]):
+                scores[:, :, query, query + 1:] = -1e9
+        scores = scores - scores.max(axis=-1, keepdims=True)
+        weights = np.exp(scores)
+        weights = weights / weights.sum(axis=-1, keepdims=True)
+        attended = np.matmul(weights, v)
+        joined = attended.transpose(0, 2, 1, 3)
+        joined = joined.reshape(x.shape[0], x.shape[1], self.width)
+        return joined @ self.out_weight.T + self.out_bias
+
+
+class GELU:
+    def __call__(self, x):
+        """Provided: Exact OpenCLIP GELU."""
+        values = x.reshape(-1)
+        activated = []
+        divisor = math.sqrt(2.0)
+        for value in values:
+            activated.append(math.erf(float(value) / divisor))
+        erf_values = np.array(activated, dtype='float32').reshape(x.shape)
+        return 0.5 * x * (1.0 + erf_values)
+
+
+class TransformerBlock:
+    def __init__(self, weights, prefix, heads):
+        self.norm1 = LayerNorm(weights[prefix+'.ln_1.weight'], weights[prefix+'.ln_1.bias'])
+        self.norm2 = LayerNorm(weights[prefix+'.ln_2.weight'], weights[prefix+'.ln_2.bias'])
+        self.attention = MultiHeadAttention(weights, prefix+'.attn', heads)
+        self.fc1_weight = weights[prefix+'.mlp.c_fc.weight']
+        self.fc1_bias = weights[prefix+'.mlp.c_fc.bias']
+        self.fc2_weight = weights[prefix+'.mlp.c_proj.weight']
+        self.fc2_bias = weights[prefix+'.mlp.c_proj.bias']
+        self.gelu = GELU()
+
+    def __call__(self, x, causal=False):
+        """TODO-04: Connect attention, MLP and residual paths."""
+        normalized = self.norm1(x)
+        attended = self.attention(normalized, causal=causal)
+        x = x + attended
+        normalized = self.norm2(x)
+        hidden = normalized @ self.fc1_weight.T + self.fc1_bias
+        hidden = self.gelu(hidden)
+        mlp = hidden @ self.fc2_weight.T + self.fc2_bias
+        return x + mlp
+
+
+class ImageEncoder:
+    def __init__(self, weights):
+        self.patch_weight = weights['visual.conv1.weight'].reshape(768, 3072)
+        self.cls = weights['visual.class_embedding'].reshape(1, 1, 768)
+        self.position = weights['visual.positional_embedding']
+        self.pre_norm = LayerNorm(weights['visual.ln_pre.weight'], weights['visual.ln_pre.bias'])
+        self.blocks = []
+        for layer in range(12):
+            prefix = 'visual.transformer.resblocks.' + str(layer)
+            self.blocks.append(TransformerBlock(weights, prefix, 12))
+        self.post_norm = LayerNorm(weights['visual.ln_post.weight'], weights['visual.ln_post.bias'])
+        self.projection = weights['visual.proj']
+
+    def patchify(self, images):
+        """TODO-01: Split into forty-nine 32x32 patches."""
+        grid = images.reshape(images.shape[0], 3, 7, 32, 7, 32)
+        grid = grid.transpose(0, 2, 4, 1, 3, 5)
+        return grid.reshape(images.shape[0], 49, 3072)
+
+    def embed(self, images):
+        """TODO-05: Build visual tokens and add learned positions."""
+        patches = self.patchify(images)
+        patches = patches @ self.patch_weight.T
+        cls = np.tile(self.cls, (images.shape[0], 1, 1))
+        tokens = np.concatenate([cls, patches], axis=1)
+        return tokens + self.position
+
+    def __call__(self, images):
+        """TODO-06: Return unit-length image vectors."""
+        x = self.embed(images)
+        x = self.pre_norm(x)
+        for block in self.blocks:
+            x = block(x, causal=False)
+        cls = x[:, 0, :]
+        output = self.post_norm(cls) @ self.projection
+        squared = output * output
+        lengths = np.sqrt(squared.sum(axis=-1, keepdims=True))
+        lengths[lengths < 1e-12] = 1e-12
+        return output / lengths
+
+import numpy as np
+from image_encoder import LayerNorm, TransformerBlock
+
+
+class TextEncoder:
+    def __init__(self, weights):
+        self.embedding = weights['token_embedding.weight']
+        self.position = weights['positional_embedding']
+        self.blocks = []
+        for layer in range(12):
+            prefix = 'transformer.resblocks.' + str(layer)
+            self.blocks.append(TransformerBlock(weights, prefix, 8))
+        self.post_norm = LayerNorm(weights['ln_final.weight'], weights['ln_final.bias'])
+        self.projection = weights['text_projection']
+
+    def embed(self, tokens):
+        """Provided: Look up word vectors and add the learned positions."""
+        words = self.embedding[tokens]
+        return words + self.position
+
+    def __call__(self, tokens):
+        """TODO-07: Pool the EOT text token and return unit vectors."""
+        x = self.embed(tokens)
+        for block in self.blocks:
+            x = block(x, causal=True)
+        x = self.post_norm(x)
+        eot_index = []
+        for row in tokens:
+            found = np.where(row == 49407)[0]
+            eot_index.append(int(found[0]) if found.size else len(row) - 1)
+        output = np.stack([x[i, eot_index[i]] for i in range(x.shape[0])])
+        output = output @ self.projection
+        squared = output * output
+        lengths = np.sqrt(squared.sum(axis=-1, keepdims=True))
+        lengths[lengths < 1e-12] = 1e-12
+        return output / lengths
+
+import json
+import math
+from pathlib import Path
+import numpy as np
+from preprocess_image import PreprocessImage
+from preprocess_text import PreprocessText
+from image_encoder import ImageEncoder
+from text_encoder import TextEncoder
+
+
+class CLIP:
+    def __init__(self, path=None):
+        """Provided: Load only the fine-tuned OpenCLIP parameters and original BPE."""
+        if path is None:
+            path = Path(__file__).resolve().parent / 'openclip.npz'
+        self.weights = {}
+        with np.load(path, allow_pickle=False) as data:
+            self.metadata = json.loads(str(data['metadata']))
+            merges = data['bpe_merges'].tolist()
+            for key in data.files:
+                if key not in ('metadata', 'format_version', 'bpe_merges'):
+                    self.weights[key] = data[key]
+        self.preprocess_image = PreprocessImage()
+        self.preprocess_text = PreprocessText(merges)
+        self.image_encoder = ImageEncoder(self.weights)
+        self.text_encoder = TextEncoder(self.weights)
+
+    def encode_image(self, path):
+        return self.image_encoder(self.preprocess_image(path))
+
+    def encode_text(self, text):
+        return self.text_encoder(self.preprocess_text(text))
+
+    def similarity(self, images, texts):
+        """TODO-08: Compare normalized image/text vectors; return [N,M]."""
+        transposed = texts.T
+        return images @ transposed
+
+    def contrastive_loss(self, images, texts):
+        """TODO-09: Average image-to-text/text-to-image cross-entropy."""
+        scores = self.similarity(images, texts)
+        scale = np.exp(self.weights['logit_scale'])
+        logits = scores * scale
+        losses = []
+        for direction in (logits, logits.T):
+            row_max = direction.max(axis=1, keepdims=True)
+            shifted = direction - row_max
+            exp_sum = np.exp(shifted).sum(axis=1)
+            row_losses = np.log(exp_sum) - np.array([shifted[i, i] for i in range(shifted.shape[0])])
+            losses.append(float(row_losses.mean()))
+        return sum(losses) / len(losses)
+
+    def rank(self, scores):
+        """Provided: Rank candidates using Python's stable basic list sorting."""
+        order = list(range(len(scores)))
+        order.sort(key=lambda index: -float(scores[index]))
+        return np.array(order, dtype='int64')

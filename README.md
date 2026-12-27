@@ -1,195 +1,95 @@
-# NumPy CLIP · 图文跨模态检索
+# 纯 NumPy 实现 CLIP 图文检索
 
-> 用纯 NumPy 从零实现 OpenCLIP ViT-B-32 的图像编码器与文本编码器，并构建可交互的「文字搜图 / 图片搜文字」Web App。
+这个项目是把 OpenCLIP ViT-B-32 的图像塔和文本塔用 NumPy 从头搭了一遍，然后用它做了个「文字搜图 / 图片搜文字」的网页。不依赖 PyTorch，不联网，权重和 BPE 词表都在 `openclip.npz` 里，直接读进来算。
 
-[![Python](https://img.shields.io/badge/Python-3.9%2B-blue)](https://www.python.org/)
-[![NumPy](https://img.shields.io/badge/NumPy-only-013243)](https://numpy.org/)
-[![Pillow](https://img.shields.io/badge/Pillow-10%2B-green)](https://python-pillow.org/)
-[![Offline](https://img.shields.io/badge/runtime-offline-lightgrey)]()
+下面按实际动手的顺序记录实现过程。
 
-本项目是《Python 程序设计》（深圳大学 · 人工智能学院）最终项目 P4 的完整实现：模型部分依据作业给定的 9 组 Step 注释补全 45 处空位，不依赖 PyTorch / TensorFlow / GPU，仅需 NumPy 与 Pillow 即可离线运行；在此之上搭建了一个图文互搜网站，并提供 LaTeX 实验报告。
+## 1. 先摸清要填什么
 
----
+作业给了三个空壳文件，一共 9 组 TODO、45 处空位，每个空位旁边都有 Step 注释说明这一步在算什么、形状是什么：
 
-## ✨ 特性
+- `image_encoder.py`：TODO-01 ~ 06，从图片切 patch 一路到输出 512 维向量
+- `text_encoder.py`：TODO-07，词向量到文本向量
+- `clip.py`：TODO-08 ~ 09，相似度矩阵和对比损失
 
-- **纯 NumPy 实现**：patch 分块、多头注意力、GELU、LayerNorm、Transformer 残差块、因果掩码、CLS / EOT 池化、L2 归一化、对称 CLIP 对比损失。
-- **数值对齐教师参考**：图像/文本嵌入与教师 FP32 参考一致，10/10 精选检索案例全部命中。
-- **双向检索**：文字搜图（Text → Image）与图片搜文字（Image → Text），支持上传本地图片。
-- **结果可视化**：10 个候选的余弦相似度柱状图 + 结果卡片，点击卡片弹出详情窗（大图、标题、caption、分数、可复制原文网址）。
-- **零 Web 框架依赖**：后端基于 Python 标准库 `http.server`，前端为原生 HTML / CSS / JS + SVG，完全离线可用。
-- **附完整实验报告**：`report.tex`，按深圳大学实验报告模板编写，XeLaTeX 可直接编译。
+`preprocess_image.py`、`preprocess_text.py`、`helpers.py`、`test.py` 和 `openclip.npz` 是现成的，不用动。`test.py --check` 会把结果和教师的 FP32 参考逐元素比对，所以实现是否正确有很明确的标尺，不用靠猜。
 
----
+## 2. 图像塔：把图片变成 50 个 token
 
-## 📁 项目结构
+**切 patch（TODO-01）**。224×224 的图按 32×32 切成 7×7 = 49 块，每块展平成 3×32×32 = 3072 维。这里最容易写错的是轴顺序：直接 reshape 成 `[B, 3, 7, 32, 7, 32]` 后，要 transpose 成 `(0, 2, 4, 1, 3, 5)`，让行、列排到通道前面，再合并成 `[B, 49, 3072]`。顺序弄反了，后面全对不上。
 
-```text
-.
-├── image_encoder.py          # 图像塔：patchify、多头注意力、Transformer、CLS 池化（TODO-01~06）
-├── text_encoder.py           # 文本塔：因果注意力、EOT 池化（TODO-07）
-├── clip.py                   # CLIP：余弦相似度、对称对比损失、排序（TODO-08~09）
-├── preprocess_image.py       # 课程给定：图像预处理
-├── preprocess_text.py        # 课程给定：BPE 分词
-├── helpers.py                # 课程给定：数值辅助
-├── test.py                   # 课程给定：自检与命令行检索入口
-├── openclip.npz              # 课程给定：微调后的 OpenCLIP 权重与 BPE 词表（约 613 MB）
-├── requirements.txt          # 依赖：numpy>=1.24, Pillow>=10
-├── demo_data/                # 10 条精选演示案例（图片、CSV、教师参考特征、案例定义）
-│   ├── images/               # 10 张演示图片
-│   ├── cases.json            # gallery 与 10 个案例
-│   ├── data.csv              # 源数据记录
-│   └── reference.npz         # 独立教师 FP32 参考特征
-├── website/                  # 图文互搜 Web App
-│   ├── server.py             # 标准库 HTTP 后端，启动时加载权重并预计算图库特征
-│   ├── index.html            # 页面结构
-│   ├── style.css             # 样式与详情弹窗
-│   └── app.js                # 检索交互、柱状图绘制、详情弹窗
-├── report.tex                # 实验报告 LaTeX 源码（XeLaTeX）
-├── README-course.md          # 课程原版说明
-└── README.md                 # 本文档
+**拆多头（TODO-02）**。把 `[B, L, D]`  reshape 成 `[B, L, H, head_dim]`，再转置成 `[B, H, L, head_dim]`。图像塔 D=768、H=12，每个头 64 维；文本塔 D=512、H=8，也是 64 维，所以这两个类可以共用。
+
+**多头注意力（TODO-03）**。一次算出 QKV：`x @ W_qkv.T + b_qkv`，沿最后一维切成三份；拆头后对 K 转置做 `Q @ K^T / sqrt(head_dim)` 得到分数；图像塔不加掩码，文本塔要加因果掩码（把 `query+1:` 之后的位置填 `-1e9`）；减最大值后 softmax，乘 V，再拼回头、过输出投影。注意 `in_proj_weight` 存的是已经按 Q/K/V 顺序拼好的矩阵，权重要转置。
+
+**Transformer 块（TODO-04）**。标准 pre-LN 结构：先 `LN → Attention` 加残差，再 `LN → MLP(GELU)` 加残差。GELU 是课程给的精确 erf 版本，照用即可。
+
+**拼 token 和位置编码（TODO-05）**。patch 过线性层投影到 768 维，前面拼一个可学习的 CLS token，变成 `[B, 50, 768]`，再加上位置编码。
+
+**出口（TODO-06）**。过 12 层 Transformer 后取第 0 个 CLS token，做 post-LN、乘 `visual.proj` 映射到 512 维，最后 L2 归一化。归一化时分母加了个 `1e-12` 下限防止除零。
+
+## 3. 文本塔：结构几乎一样，三处不同
+
+`text_encoder.py` 直接复用图像塔里的 `LayerNorm` 和 `TransformerBlock`，只改三点：
+
+- 12 个 block，宽度 512、8 个头，前缀是 `transformer.resblocks.*` 而不是 `visual.transformer.resblocks.*`
+- 每个 block 都开 `causal=True`，让模型只能看到当前位置之前的词
+- 池化不用 CLS，而是取**第一个 EOT token（id 49407）**对应的向量，过 `ln_final` 和 `text_projection` 后再 L2 归一化
+
+EOT 的位置要按每条样本自己的 token 序列去 `np.where(row == 49407)` 找，不能写死下标，因为短句会被 padding 补齐到 77 个 token。
+
+## 4. 检索与损失
+
+两边的输出都是单位向量，所以 `images @ texts.T` 直接就是余弦相似度矩阵 `[N, M]`（TODO-08），拿来排序就是 Top-K 检索。
+
+对比损失（TODO-09）先把相似度乘 `exp(logit_scale)` 放大成 logits，然后分别在「图找文」和「文找图」两个方向算交叉熵再取平均：
+
+```
+row_max = direction.max(axis=1, keepdims=True)   # 减最大值，数值稳定
+shifted = direction - row_max
+loss_i  = log(sum(exp(shifted))) - shifted[i, i] # 对角线是正确配对
 ```
 
-> 请保持 `openclip.npz`、六个原始模块与 `helpers.py` 位于同一目录，`demo_data/` 不可拆走。
+减去每行最大值这一步不能省，否则 exp 容易溢出。
 
----
-
-## 🚀 快速开始
-
-### 1. 环境准备
-
-需要 Python 3.9+，仅依赖 NumPy 与 Pillow，无需 GPU、无需联网：
-
-```bash
-pip install -r requirements.txt
-```
-
-### 2. 启动图文互搜网站（推荐）
-
-```bash
-cd website
-python -B server.py
-```
-
-首次启动会加载约 613 MB 权重并预计算 10 张演示图片的特征，约需 3–10 秒。看到 `服务已启动：http://127.0.0.1:8000` 后，在浏览器打开：
-
-```text
-http://127.0.0.1:8000
-```
-
-服务只监听本机回环地址 `127.0.0.1`，不对外网开放。按 `Ctrl + C` 停止。
-
-**操作示例**
-
-1. 「文字搜图」输入 `a panda` → Top-1 命中成都大熊猫图片，相似度 **0.713**；
-2. 「图片搜文字」选中该熊猫图片（或上传本地图片）→ Top-1 命中 *"In Chengdu, Finding Peace in Parks and Heat in Cuisine"*，相似度 **0.812**；
-3. 点击结果卡片的图片或标题可弹出详情窗，查看大图、标题、caption、相似度与可复制的原文网址（`Esc` 或点击遮罩关闭）。
-
-### 3. 运行作业自检
-
-在项目根目录执行：
+## 5. 验证
 
 ```bash
 python -B test.py --check
 ```
 
-完整输出：
+输出：
 
 ```text
 PASS: image/text embeddings agree with teacher FP32 reference
 PASS: symmetric CLIP loss = 1.2921941561216954e-05
-T2I-01 PASS For Naomi Watts, Art Is Like a Tattoo. She Explains How.
-T2I-02 PASS Celebrating America, Scoop by Frosty Scoop
-T2I-03 PASS Was Mary Todd Lincoln Driven 'Mad' by a Vitamin Deficiency?
-T2I-04 PASS Millennial Moms-to-Be Don't Hide the Bump
-T2I-05 PASS Using the Airbnb Model to Protect the Environment
-I2T-01 PASS The Athletic Lays Off 8 Percent of Staff
-I2T-02 PASS Weekend Auto Calendar: Pebble, Pebble Everywhere
-I2T-03 PASS In Chengdu, Finding Peace in Parks and Heat in Cuisine
-I2T-04 PASS Met Museum Plans Michelangelo Exhibition
-I2T-05 PASS Preserving the Past for Museum Visitors of the Future
+...
 Passed 10/10 curated examples; 10 candidates; this is not dataset accuracy.
 ```
 
-### 4. 命令行检索
+第一次跑通后主要调的就是上面提到的几个点：patch 的 transpose 轴顺序、权重矩阵要不要转置、因果掩码改的是分数而不是注意力输出、EOT  token 的索引按样本找。每次改完直接跑 `--check`，看嵌入是否还和教师参考一致，定位很快。
+
+顺带一提，环境里自带的 Python 3.15 已经有 NumPy 和 Pillow，所以全程没装包；`test.py --text "a panda"` 和 `--image <路径>` 也能直接在命令行看检索结果。
+
+## 6. 搭网页
+
+模型跑通之后再接网站。环境里没有 FastAPI 和 Matplotlib，也没联网装，所以后端用标准库 `http.server` 写了个 `website/server.py`：启动时加载 `openclip.npz`，把 10 张演示图提前编码存好；收到查询后只编码一次输入，再和预计算的特征做矩阵乘法、排序，返回 JSON。前端是原生 HTML/CSS/JS，相似度柱状图直接用 SVG 画，没引任何库。
 
 ```bash
-python -B test.py --text "a panda"
-python -B test.py --image "demo_data/images/n24_017ea726-ccc3-5ace-840d-11dac408bbea.jpg"
-python -B test.py --text "a panda" --output results   # 导出检索图片与 caption
-python -B test.py --interactive                        # 交互模式
+cd website && python -B server.py
+# 打开 http://127.0.0.1:8000
 ```
 
----
+文搜图输入 `a panda`，Top-1 是熊猫图，分数 **0.713**；反过来用这张图搜文字，Top-1 是对应的 caption，分数 **0.812**，和课程 PPT 里的示例一致。
 
-## 🧠 实现概要
+网页部分后来还修了三个小问题：
 
-两侧编码器将输入映射到共享的 512 维单位向量空间，检索即矩阵乘法与排序。
+1. 结果卡片里的 `image` 字段本身已经带 `images/` 前缀，拼 URL 时又加了一次，导致图片 404；
+2. 点击标题一开始是跳纽约时报外链，但这个网址在国内网络会超时，改成页面内详情弹窗，展示大图、标题、caption、分数，并提供原文网址复制；
+3. 浏览器缓存了旧版 `app.js`，改完看不到变化，于是服务端加了 `Cache-Control: no-store`，静态资源链接带上版本号，并在页面标题旁放了个 `v2` 小徽章方便确认。
 
-| 练习组 | 关键操作 | 输入形状 | 输出形状 |
-| --- | --- | --- | --- |
-| TODO-01 | Patchify 分块 | `[B,3,224,224]` | `[B,49,3072]` |
-| TODO-02 | 拆分注意力头 | `[B,L,D]` | `[B,H,L,64]` |
-| TODO-03 | 多头注意力 | `[B,L,D]` | `[B,L,D]` |
-| TODO-04 | Transformer 残差块 | `[B,L,D]` | `[B,L,D]` |
-| TODO-05 | Patch 投影 + CLS + 位置 | `[B,49,3072]` | `[B,50,768]` |
-| TODO-06 | 图像塔与 CLS 池化 | `[B,3,224,224]` | `[B,512]` |
-| TODO-07 | 文本塔与 EOT 池化 | `[B,77]` | `[B,512]` |
-| TODO-08 | 图文相似度 | `[N,512]×[512,M]` | `[N,M]` |
-| TODO-09 | 对称对比损失 | `[B,B]` | 标量 |
+## 7. 关于数据
 
-- **图像塔**：12 层 Transformer，宽 768，12 头，无因果掩码，取第 0 个 CLS token。
-- **文本塔**：12 层 Transformer，宽 512，8 头，启用因果掩码，取首个 EOT token（id 49407）。
-- **相似度**：两塔输出均归一化，故 $S = I T^{\top}$ 即余弦相似度矩阵。
-- **损失**：对称 CLIP 对比损失，双向交叉熵取平均，温度系数由 `logit_scale` 学习得到。
+`demo_data/` 里只有 10 张图、10 条案例（5 个文搜图 + 5 个图搜文共用同一批图），这是学生版刻意精简的规模，用来核对实现正确性，不能拿来当全量数据集的准确率。教师端完整版是 20,000 张图 / 100,000 条 caption。
 
-完整的维度变化、调试过程与结果分析见 [`report.tex`](report.tex)。
-
----
-
-## 📊 数据说明
-
-`demo_data/` 仅包含 **10 条精选成功案例**（5 个文搜图 + 5 个图搜文共享 10 张图片），用于离线核对实现正确性，**不代表完整数据集准确率**。课程教师端完整版为 20,000 张图片 / 100,000 条 caption。检索结果中的原文链接指向《纽约时报》，在国内网络下可能无法直接打开，因此网页采用本地详情弹窗展示信息并提供网址复制。
-
----
-
-## ⚠️ 上传 GitHub 前的重要提示
-
-`openclip.npz` 约 **613 MB**，超过 GitHub 单文件 100 MB 的硬性限制，直接 `git push` 会被拒绝。推荐二选一：
-
-**方案 A：使用 Git LFS（推荐）**
-
-```bash
-git lfs install
-git lfs track "*.npz"
-git add .gitattributes openclip.npz
-git commit -m "Add OpenCLIP weights via LFS"
-git push
-```
-
-**方案 B：权重单独托管**
-
-将 `openclip.npz` 放到 GitHub Release 或网盘，在 README 中给出下载地址，并把 `openclip.npz` 加入 `.gitignore`；克隆后手动下载放到项目根目录即可运行。
-
-建议同时添加 `.gitignore`：
-
-```text
-__pycache__/
-*.pyc
-results/
-.edge-*/
-```
-
----
-
-## 📄 实验报告
-
-[`report.tex`](report.tex) 按深圳大学实验报告模板编写，涵盖实验目标、方法概述、九组 TODO 维度变化、完整检查结果、调试过程与改进方向。在 Overleaf 中新建 XeLaTeX 项目，上传该文件即可编译生成 PDF；封面中的专业、姓名、学号、实验时间、提交时间需自行填写。如需在报告中插入网页截图，将图片存为 `figs/website.png` 并取消文件中对应 `figure` 环境的注释。
-
----
-
-## 🙏 致谢
-
-- 课程：《Python 程序设计》，深圳大学人工智能学院，指导教师：舒婷
-- 模型权重与预处理规范：OpenCLIP ViT-B-32（微调版，课程提供）
-- 演示数据：N24News / The New York Times 图文数据子集（课程提供）
+另外 `openclip.npz` 有 613 MB，超过 GitHub 单文件 100 MB 的限制，直接 push 会被拒；要传上去得先 `git lfs track "*.npz"`，或者把权重放到 Release 里、仓库里只留代码，README 里说明怎么放回来。
